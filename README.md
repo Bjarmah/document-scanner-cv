@@ -25,16 +25,20 @@ A beginner-friendly, portfolio-ready **Computer Vision** project built entirely 
 
 ```text
 Document_Scanner/
-├── app.py                  # Interactive Streamlit web UI with step-by-step CV inspector
+├── app.py                  # Interactive Streamlit web UI (samples, upload, live camera)
 ├── cli.py                  # Command-line scanner + sample generator
+├── live.py                 # High-FPS native OpenCV live scanner window
 ├── requirements.txt        # Runtime dependencies
 ├── requirements-dev.txt    # Dev/test dependencies (pytest, playwright)
 ├── src/
 │   └── docscanner/
 │       ├── __init__.py
+│       ├── camera.py       # Camera stream loader, stability tracker, and HUD overlay
 │       ├── pipeline.py     # Core OpenCV + NumPy scanning pipeline
 │       └── samples.py      # Synthetic tilted receipt & notes generators
 ├── tests/
+│   ├── run_browser_check.py
+│   ├── test_camera.py      # Unit tests for camera source parsing & stability tracker
 │   └── test_pipeline.py    # Unit & end-to-end geometry tests
 └── samples/                # Optional generated sample images
 ```
@@ -62,12 +66,24 @@ streamlit run app.py
 ```
 
 Inside the app you can:
-- Test immediately with built-in tilted samples or upload your own photo
+- Test immediately with built-in tilted samples, upload your own photo, or connect a **Live Phone / Webcam Stream** (`http://<phone-ip>:8080/video` or webcam index `0`) with steady-frame auto-capture
 - Tune **Canny thresholds**, **Gaussian blur**, and **Adaptive threshold** parameters live
 - Inspect every intermediate CV stage (**Grayscale → Edges → Warped → Corner Coordinates**)
 - Download the scanned result as a PNG
 
-### 3. Use the CLI
+### 3. Use the Native Live Scanner (High-FPS OpenCV Window)
+
+Connect a phone IP stream (e.g., Android **IP Webcam**) or a virtual/USB webcam (`0`, `1`):
+
+```bash
+python live.py --source http://192.168.0.100:8080/video --auto-capture
+# Or with a local/virtual webcam:
+python live.py --source 0
+```
+
+Controls: `[Space]` manual save, `[A]` toggle auto-capture, `[Q]`/`[Esc]` quit.
+
+### 4. Use the CLI
 
 Generate sample images in `samples/` and scan one while saving intermediate CV stages:
 

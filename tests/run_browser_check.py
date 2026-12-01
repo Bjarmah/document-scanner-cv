@@ -55,6 +55,11 @@ def main() -> int:
             page.get_by_text("Detected 4-corner document boundary").wait_for(timeout=15000)
             page.get_by_role("button", name="⬇️ Download Scanned PNG").wait_for(timeout=10000)
 
+            # Verify the Live Phone / Webcam Stream mode renders its controls cleanly
+            page.get_by_text("Live Phone / Webcam Stream").click()
+            page.get_by_text("Stream URL or Webcam Index").wait_for(timeout=10000)
+            page.get_by_role("button", name="▶️ Start Live Stream").wait_for(timeout=10000)
+
             assert not page_errors, f"Page errors: {page_errors}"
             assert not console_errors, f"Console errors: {console_errors}"
             browser.close()
