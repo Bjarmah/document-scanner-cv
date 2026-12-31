@@ -1,4 +1,4 @@
-"""Live camera stream utilities and temporal corner stability tracking."""
+"""Live camera stream utilities, focus-gated corner stability tracking, and HUD rendering."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from .pipeline import order_points
 
 @dataclass
 class StabilityStatus:
-    """Snapshot of temporal corner stability across recent frames."""
+    """Snapshot of temporal corner stability and focus readiness across recent frames."""
 
     is_valid_quad: bool
     mean_corner_shift: float | None
@@ -21,12 +21,14 @@ class StabilityStatus:
     progress: float  # 0.0 to 1.0
     is_locked: bool
     smoothed_corners: np.ndarray | None
+    sharpness_var: float | None = None
+    is_sharp_enough: bool = True
 
 
 def parse_camera_source(source: str | int) -> int | str:
     """Convert a user-provided camera identifier into an OpenCV VideoCapture source.
 
-    Numeric strings like ``"0"`` or ``"1"`` become integer device indices (for local or
+    Numeric strings like ``"0"`` or ``"1"`` become integer device indices (for USB or
     virtual webcams such as DroidCam/Iriun). Stream URLs (``http://...``, ``rtsp://...``)
     are returned as stripped strings.
     """
@@ -46,12 +48,11 @@ def parse_camera_source(source: str | int) -> int | str:
 
 
 class CornerStabilityTracker:
-    """Track 4-corner stability across consecutive frames to enable steady auto-capture.
+    """Track 4-corner stability across consecutive frames for steady auto-capture.
 
-    Why this exists:
-        Single-frame contour detection jitters when holding a phone by hand. By checking
-        how far each corner moves between frames and smoothing with an exponential moving
-        average (EMA), we avoid blurry mid-motion captures and stabilize the overlay.
+    Smooths frame-to-frame corner jitter with an exponential moving average (EMA)
+    and optionally gates capture lock on Laplacian focus variance to prevent
+    saving motion-blurred frames.
     """
 
     def __init__(
@@ -60,6 +61,7 @@ class CornerStabilityTracker:
         required_frames: int = 8,
         max_shift_px: float = 18.0,
         ema_alpha: float = 0.45,
+        min_sharpness: float = 0.0,
     ) -> None:
         if required_frames < 1:
             raise ValueError("required_frames must be >= 1")
@@ -67,10 +69,13 @@ class CornerStabilityTracker:
             raise ValueError("max_shift_px must be > 0")
         if not 0.0 < ema_alpha <= 1.0:
             raise ValueError("ema_alpha must be in (0, 1]")
+        if min_sharpness < 0:
+            raise ValueError("min_sharpness must be >= 0")
 
         self.required_frames = int(required_frames)
         self.max_shift_px = float(max_shift_px)
         self.ema_alpha = float(ema_alpha)
+        self.min_sharpness = float(min_sharpness)
         self.reset()
 
     def reset(self) -> None:
@@ -79,8 +84,14 @@ class CornerStabilityTracker:
         self._smoothed_corners: np.ndarray | None = None
         self._stable_frames = 0
 
-    def update(self, corners: np.ndarray | None, *, used_fallback: bool) -> StabilityStatus:
-        """Update tracker state with the current frame's detected corners."""
+    def update(
+        self,
+        corners: np.ndarray | None,
+        *,
+        used_fallback: bool,
+        sharpness_var: float | None = None,
+    ) -> StabilityStatus:
+        """Update tracker state with the current frame's detected corners and optional focus score."""
         if used_fallback or corners is None:
             self.reset()
             return StabilityStatus(
@@ -91,9 +102,12 @@ class CornerStabilityTracker:
                 progress=0.0,
                 is_locked=False,
                 smoothed_corners=None,
+                sharpness_var=sharpness_var,
+                is_sharp_enough=False,
             )
 
         ordered = order_points(corners)
+        is_sharp = True if sharpness_var is None else (sharpness_var >= self.min_sharpness)
 
         if self._prev_corners is None:
             self._prev_corners = ordered
@@ -101,7 +115,6 @@ class CornerStabilityTracker:
             self._stable_frames = 1
             shift: float | None = 0.0
         else:
-            # Measure average Euclidean shift across the 4 matching corners.
             per_corner_dist = np.linalg.norm(ordered - self._prev_corners, axis=1)
             shift = float(np.mean(per_corner_dist))
             self._prev_corners = ordered
@@ -113,12 +126,11 @@ class CornerStabilityTracker:
                     self.ema_alpha * ordered + (1.0 - self.ema_alpha) * self._smoothed_corners
                 ).astype(np.float32)
             else:
-                # Significant camera motion: restart stability counter at the new pose.
                 self._stable_frames = 1
                 self._smoothed_corners = ordered.copy()
 
         progress = min(1.0, self._stable_frames / float(self.required_frames))
-        is_locked = self._stable_frames >= self.required_frames
+        is_locked = (self._stable_frames >= self.required_frames) and is_sharp
 
         return StabilityStatus(
             is_valid_quad=True,
@@ -128,6 +140,8 @@ class CornerStabilityTracker:
             progress=progress,
             is_locked=is_locked,
             smoothed_corners=None if self._smoothed_corners is None else self._smoothed_corners.copy(),
+            sharpness_var=sharpness_var,
+            is_sharp_enough=is_sharp,
         )
 
 
@@ -139,45 +153,93 @@ def open_capture(source: str | int, *, buffer_size: int = 1) -> cv2.VideoCapture
         cap.release()
         raise ConnectionError(f"Could not open camera stream: {parsed!r}")
 
-    # Minimize internal frame buffering so Wi-Fi IP streams stay near real time.
     cap.set(cv2.CAP_PROP_BUFFERSIZE, float(max(1, buffer_size)))
     return cap
 
 
-def draw_stability_hud(frame: np.ndarray, status: StabilityStatus) -> np.ndarray:
-    """Overlay a lightweight stability bar and lock indicator onto a preview frame."""
+def draw_stability_hud(
+    frame: np.ndarray,
+    status: StabilityStatus,
+    *,
+    mode_label: str | None = None,
+    latency_ms: float | None = None,
+) -> np.ndarray:
+    """Overlay a technical telemetry HUD onto a live preview frame."""
     canvas = frame.copy()
     h, w = canvas.shape[:2]
 
-    bar_w = min(280, max(120, w // 3))
-    bar_h = 18
-    x0, y0 = 16, 16
+    panel_w = min(330, max(190, int(w * 0.44)))
+    panel_h = 66 if (mode_label or status.sharpness_var is not None) else 52
+    x0, y0 = 14, 14
 
-    cv2.rectangle(canvas, (x0 - 4, y0 - 4), (x0 + bar_w + 4, y0 + bar_h + 28), (20, 20, 20), -1)
-    cv2.rectangle(canvas, (x0, y0), (x0 + bar_w, y0 + bar_h), (80, 80, 80), 1)
+    # Translucent dark slate backing panel
+    region = canvas[y0 : min(h, y0 + panel_h), x0 : min(w, x0 + panel_w)]
+    if region.size > 0:
+        backdrop = np.full_like(region, (22, 22, 20))
+        cv2.addWeighted(backdrop, 0.80, region, 0.20, 0, region)
+        cv2.rectangle(
+            canvas,
+            (x0, y0),
+            (min(w - 1, x0 + panel_w), min(h - 1, y0 + panel_h)),
+            (95, 92, 86),
+            1,
+        )
+
+    bar_x = x0 + 10
+    bar_y = y0 + 10
+    bar_w = max(40, panel_w - 20)
+    bar_h = 8
+
+    cv2.rectangle(canvas, (bar_x, bar_y), (bar_x + bar_w, bar_y + bar_h), (62, 60, 56), -1)
+
+    if status.is_locked:
+        bar_color = (76, 175, 110)
+        headline = "LOCKED  |  STEADY QUAD"
+    elif status.is_valid_quad and not status.is_sharp_enough:
+        bar_color = (52, 130, 217)
+        headline = "HOLD FOCUS  |  LOW SHARPNESS"
+    elif status.is_valid_quad:
+        bar_color = (43, 130, 217)
+        headline = f"TRACKING  |  {status.stable_frames}/{status.required_frames} FRAMES"
+    else:
+        bar_color = (62, 74, 196)
+        headline = "SEARCHING  |  NO 4-CORNER QUAD"
 
     fill_w = int(round(bar_w * status.progress))
-    if status.is_locked:
-        bar_color = (40, 210, 80)
-        label = "LOCKED - STEADY"
-    elif status.is_valid_quad:
-        bar_color = (0, 195, 255)
-        label = f"Hold steady... {int(round(status.progress * 100))}%"
-    else:
-        bar_color = (60, 80, 220)
-        label = "Searching for 4 corners..."
-
     if fill_w > 0:
-        cv2.rectangle(canvas, (x0, y0), (x0 + fill_w, y0 + bar_h), bar_color, -1)
+        cv2.rectangle(canvas, (bar_x, bar_y), (bar_x + fill_w, bar_y + bar_h), bar_color, -1)
 
     cv2.putText(
         canvas,
-        label,
-        (x0, y0 + bar_h + 18),
+        headline,
+        (bar_x, bar_y + 26),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.52,
-        (240, 240, 240),
+        0.44,
+        (238, 235, 228),
         1,
         cv2.LINE_AA,
     )
+
+    meta_parts: list[str] = []
+    if status.mean_corner_shift is not None:
+        meta_parts.append(f"d={status.mean_corner_shift:.1f}px")
+    if status.sharpness_var is not None:
+        meta_parts.append(f"focus={status.sharpness_var:.0f}")
+    if latency_ms is not None:
+        meta_parts.append(f"{latency_ms:.0f}ms")
+    if mode_label:
+        meta_parts.append(mode_label.upper())
+
+    if meta_parts and panel_h >= 60:
+        cv2.putText(
+            canvas,
+            "  |  ".join(meta_parts),
+            (bar_x, bar_y + 44),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.38,
+            (172, 168, 160),
+            1,
+            cv2.LINE_AA,
+        )
+
     return canvas
