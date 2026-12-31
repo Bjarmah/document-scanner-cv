@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -17,17 +18,21 @@ if str(SRC_DIR) not in sys.path:
 
 from docscanner import (  # noqa: E402
     CornerStabilityTracker,
-    detect_document_contour,
+    compute_sharpness,
+    detect_document,
     draw_stability_hud,
     enhance_scan,
     four_point_transform,
     open_capture,
+    save_pdf,
 )
+
+_MODES = ("sauvola", "color", "gray", "bw", "original")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Real-time OpenCV Document Scanner for phone streams or webcams.",
+        description="Real-time OpenCV Document Scanner for phone IP streams or webcams.",
     )
     parser.add_argument(
         "--source",
@@ -36,12 +41,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=("bw", "gray", "color", "original"),
-        default="bw",
-        help="Enhancement mode for the live warped preview (default: bw).",
+        choices=_MODES,
+        default="sauvola",
+        help="Enhancement mode for the live warped preview (default: sauvola).",
     )
     parser.add_argument("--output-dir", default="output", help="Directory for saved scans.")
     parser.add_argument("--steady-frames", type=int, default=10, help="Frames needed for auto-capture lock.")
+    parser.add_argument(
+        "--min-sharpness",
+        type=float,
+        default=40.0,
+        help="Minimum Laplacian focus variance required before auto-capture triggers.",
+    )
     parser.add_argument("--auto-capture", action="store_true", help="Automatically save once corners lock steady.")
     return parser
 
@@ -60,11 +71,18 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     cap = open_capture(args.source)
-    tracker = CornerStabilityTracker(required_frames=args.steady_frames)
+    tracker = CornerStabilityTracker(
+        required_frames=args.steady_frames,
+        min_sharpness=args.min_sharpness,
+    )
     auto_capture = bool(args.auto_capture)
-    saved_count = 0
+    mode_idx = _MODES.index(args.mode)
+    saved_pages: list[np.ndarray] = []
 
-    print("Live scanner started. Controls: [Space] Save scan | [A] Toggle auto-capture | [Q/Esc] Quit")
+    print(
+        "Live scanner started. Controls: "
+        "[Space] Save PNG | [P] Export session PDF | [M] Cycle mode | [A] Toggle auto-capture | [Q/Esc] Quit"
+    )
 
     try:
         while True:
@@ -73,24 +91,28 @@ def main() -> int:
                 print("Stream ended or failed to read frame.", file=sys.stderr)
                 break
 
-            corners, _, _, _, overlay, used_fallback, _ = detect_document_contour(frame)
-            status = tracker.update(corners, used_fallback=used_fallback)
-            hud = draw_stability_hud(overlay, status)
+            t0 = time.perf_counter()
+            mode = _MODES[mode_idx]
+            det = detect_document(frame, target_height=480)
+            sharp = compute_sharpness(det.gray)
+            status = tracker.update(det.corners, used_fallback=det.used_fallback, sharpness_var=sharp)
 
-            active_corners = status.smoothed_corners if status.smoothed_corners is not None else corners
+            active_corners = status.smoothed_corners if status.smoothed_corners is not None else det.corners
             warped = four_point_transform(frame, active_corners)
-            scanned = enhance_scan(warped, mode=args.mode)
+            scanned = enhance_scan(warped, mode=mode)  # type: ignore[arg-type]
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
+            hud = draw_stability_hud(det.contour_overlay, status, mode_label=mode, latency_ms=elapsed_ms)
             right_pane = _resize_to_match_height(scanned, hud.shape[0])
             combined = np.hstack([hud, right_pane])
-            cv2.imshow("Live Document Scanner (Camera | Scan)", combined)
+            cv2.imshow("Document Scanner (Camera | Rectified Scan)", combined)
 
             if auto_capture and status.is_locked:
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                save_path = out_dir / f"live_scan_{stamp}_{saved_count}.png"
+                save_path = out_dir / f"live_scan_{stamp}_{len(saved_pages)}.png"
                 cv2.imwrite(str(save_path), scanned)
-                saved_count += 1
-                print(f"[Auto-captured] Saved {save_path}")
+                saved_pages.append(scanned.copy())
+                print(f"[Auto-captured] Saved {save_path} (focus={sharp:.0f})")
                 tracker.reset()
 
             key = cv2.waitKey(1) & 0xFF
@@ -98,10 +120,20 @@ def main() -> int:
                 break
             if key == ord(" "):
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                save_path = out_dir / f"live_scan_{stamp}_{saved_count}.png"
+                save_path = out_dir / f"live_scan_{stamp}_{len(saved_pages)}.png"
                 cv2.imwrite(str(save_path), scanned)
-                saved_count += 1
+                saved_pages.append(scanned.copy())
                 print(f"[Manual] Saved {save_path}")
+            elif key == ord("m"):
+                mode_idx = (mode_idx + 1) % len(_MODES)
+                print(f"Enhancement mode -> {_MODES[mode_idx]}")
+            elif key == ord("p"):
+                if saved_pages:
+                    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    pdf_path = save_pdf(saved_pages, out_dir / f"live_session_{stamp}.pdf")
+                    print(f"[PDF] Exported {len(saved_pages)} pages to {pdf_path}")
+                else:
+                    print("No captured pages yet. Press [Space] first.")
             elif key == ord("a"):
                 auto_capture = not auto_capture
                 print(f"Auto-capture {'ENABLED' if auto_capture else 'DISABLED'}")
